@@ -24,12 +24,12 @@ labeling.
 
 Unlike the earlier cache-reading version of this app, everything here is
 computed **dynamically**: the "Source path" / "Material" / "d-spacing" /
-"Pixel size" / "Tile size" / "Stride" / "Decomposition" (PCA or NMF) /
+"Pixel size" / "Tile size" / "Stride" / "Decomposition" (PCA, NMF or ICA) /
 "Apply CLAHE" controls (same core set tile_inspector_app.py has, via the
 shared twist_mapper_GPU.source_loading module), plus a "Number of
 clusters" control specific to this app, feed straight into
 `twist_mapper_GPU.dynamic_pipeline.run_dynamic_pipeline` on "Load &
-Recompute" — batched GPU correlogram generation + PCA/NMF + K-means, ~10s
+Recompute" — batched GPU correlogram generation + PCA/NMF/ICA + K-means, ~10s
 end to end for the full 606-frame/218,766-tile reference video (see that
 module's docstring for why this is now fast enough to redo on demand,
 where the notebook pipeline this mirrors takes 9-24 minutes). Unlike the
@@ -40,7 +40,7 @@ recomputation is only triggered by the explicit "Load & Recompute" click.
 The "PCs used for clustering" checkboxes and "Number of clusters" are
 separate: clustering doesn't depend on tiling or the decomposition, so
 their "Compute clustering" button re-fits only K-means on the
-already-computed decomposition (PCA or NMF), with no reload. Component
+already-computed decomposition (PCA, NMF or ICA), with no reload. Component
 names in the UI are 1-based (PC1..PC10).
 """
 
@@ -95,7 +95,7 @@ D_SPACING_ANG = default_d_spacing_ang(get_material(DEFAULT_MATERIAL))
 def run_pipeline_for(path, tile_size, stride, pixel_size_ang, d_spacing_ang, apply_clahe,
                      n_clusters=N_CLUSTERS, method='pca'):
     """Loads `path` and runs the full dynamic pipeline (tiling -> batched
-    correlograms -> decomposition (PCA or NMF, see `method`) -> K-means)
+    correlograms -> decomposition (PCA, NMF or ICA, see `method`) -> K-means)
     against it. Returns a DynamicPipelineResult (see dynamic_pipeline.py)."""
     video_tensor = load_video_tensor(path, device)
     expected_radius = TileFFTAnalysis.expected_ring_radius(tile_size, pixel_size_ang, d_spacing_ang)
@@ -140,14 +140,48 @@ pca_components = None      # (N_COMPONENTS, n_bins) -- PCA loadings or NMF basis
 explained_variance_ratio = None  # None when method='nmf'
 n_bins = 0
 selected_pcs = list(DEFAULT_SELECTED_PCS)   # 0-based components feeding K-means + the pixel blend
-current_method = 'pca'     # 'pca' or 'nmf' -- which decomposition is currently active
+current_method = 'pca'     # 'pca', 'nmf' or 'ica' -- which decomposition is currently active
+COMPONENT_PREFIX = {'pca': 'PC', 'nmf': 'NMF', 'ica': 'IC'}  # legend label per method
 
 CLUSTER_COLORS = np.zeros((0, 3), dtype=np.uint8)
 
+# Cluster color schemes for the "Color scheme" dropdown. Grays, black and
+# white are left out of every scheme (they vanish on a grayscale frame), and
+# colors are ordered so the first few clusters get the most distinct ones.
+COLOR_SCHEMES = {
+    # Okabe & Ito (2008), color-blind safe; black dropped, light yellow last
+    'Okabe-Ito (color-blind safe)': ['#0072B2', '#E69F00', '#009E73', '#D55E00',
+                                     '#CC79A7', '#56B4E9', '#F0E442'],
+    # Paul Tol "vibrant", color-blind safe; gray dropped
+    'Tol vibrant (color-blind safe)': ['#0077BB', '#EE7733', '#009988', '#EE3377',
+                                       '#33BBEE', '#CC3311'],
+    # Paul Tol "bright", color-blind safe; gray dropped
+    'Tol bright (color-blind safe)': ['#4477AA', '#EE6677', '#228833', '#CCBB44',
+                                      '#66CCEE', '#AA3377'],
+    # ColorBrewer Set1, most saturated; gray dropped
+    'Set1 (high contrast)': ['#E41A1C', '#377EB8', '#4DAF4A', '#984EA3',
+                             '#FF7F00', '#FFFF33', '#A65628', '#F781BF'],
+    # matplotlib tab10 in order; gray and olive dropped
+    'tab10': ['#1f77b4', '#ff7f0e', '#2ca02c', '#d62728', '#9467bd',
+              '#8c564b', '#e377c2', '#17becf'],
+}
+DEFAULT_COLOR_SCHEME = 'Okabe-Ito (color-blind safe)'
+# Used, after a scheme's own colors run out, for clusters beyond its length:
+# tab20 without its two grays (18 colors).
+_EXTRA_COLORS = [matplotlib.colors.to_hex(c) for i, c in enumerate(matplotlib.colormaps['tab20'].colors)
+                 if i not in (14, 15)]
 
-def _cluster_colors(n):
-    tab10 = matplotlib.colormaps['tab10'].resampled(max(n, 1))
-    return (np.array([tab10(i)[:3] for i in range(n)]) * 255).astype(np.uint8).reshape(-1, 3)
+
+def _cluster_colors(n, scheme=None):
+    """(n, 3) uint8 RGB colors for n clusters from `scheme` (a COLOR_SCHEMES
+    key; default: the dropdown's current choice). Past the scheme's own
+    length, colors continue from _EXTRA_COLORS, skipping any already used."""
+    scheme = scheme or state['color_scheme']
+    colors = list(COLOR_SCHEMES[scheme])
+    colors += [c for c in _EXTRA_COLORS if c.lower() not in {x.lower() for x in colors}]
+    colors = [colors[i % len(colors)] for i in range(n)]
+    rgb = [matplotlib.colors.to_rgb(c) for c in colors]
+    return (np.array(rgb, dtype=np.float64) * 255).round().astype(np.uint8).reshape(-1, 3)
 
 
 def get_frame_np(frame_idx):
@@ -158,14 +192,19 @@ def get_frame_np(frame_idx):
 # State
 # ----------------------------------------------------------------------
 
-state = {'frame': 0, 'alpha': 0.5}
+# 'visible': cluster numbers currently switched on in the "Show clusters"
+# checkboxes (all of them after every (re)clustering).
+state = {'frame': 0, 'alpha': 0.5, 'visible': [], 'color_scheme': DEFAULT_COLOR_SCHEME}
 
 
-def compute_overlay_rgb(frame_idx, alpha):
+def compute_overlay_rgb(frame_idx, alpha, visible=None, colors=None):
     """Grayscale frame blended with the cluster-color overlay at `alpha`
-    (0 = raw frame only, 1 = cluster colors only). Pixels the tile grid
-    never covers (see pixel_cluster_map.blend_pc_field's `covered` return)
-    always show the raw frame, regardless of alpha. Row 0 = top, matching
+    (0 = raw frame only, 1 = cluster colors only). Only clusters listed in
+    `visible` (default: state['visible']) are colored; pixels of hidden
+    clusters, and pixels the tile grid never covers (see
+    pixel_cluster_map.blend_pc_field's `covered` return), show the raw
+    frame regardless of alpha. `colors` (default: CLUSTER_COLORS) gives the
+    per-cluster RGB. Row 0 = top, matching
     the source video tensor (NOT Bokeh's bottom-up image convention --
     see compute_rgba)."""
     frame = get_frame_np(frame_idx)  # (H, W), float32 in [0, 1]
@@ -178,9 +217,17 @@ def compute_overlay_rgb(frame_idx, alpha):
     labels_np = labels.detach().cpu().numpy()
     covered_np = covered.detach().cpu().numpy()
 
-    overlay = CLUSTER_COLORS[labels_np].astype(np.float32)  # (H, W, 3)
+    if visible is None:
+        visible = state['visible']
+    shown = np.zeros(N_CLUSTERS_ACTUAL, dtype=bool)
+    shown[[v for v in visible if 0 <= v < N_CLUSTERS_ACTUAL]] = True
+    colored = covered_np & shown[labels_np]
+
+    if colors is None:
+        colors = CLUSTER_COLORS
+    overlay = colors[labels_np].astype(np.float32)  # (H, W, 3)
     blended = rgb.copy()
-    blended[covered_np] = (1 - alpha) * rgb[covered_np] + alpha * overlay[covered_np]
+    blended[colored] = (1 - alpha) * rgb[colored] + alpha * overlay[colored]
     return np.clip(blended, 0, 255).astype(np.uint8)
 
 
@@ -243,7 +290,7 @@ stride_input = pn.widgets.IntInput(name='Stride (px)', value=DEFAULT_STRIDE,
                                    start=1, step=1, width=110)
 n_clusters_input = pn.widgets.IntInput(name='Number of clusters', value=N_CLUSTERS,
                                        start=2, step=1, width=130)
-method_selector = pn.widgets.Select(name='Decomposition', options=['PCA', 'NMF'], value='PCA', width=100)
+method_selector = pn.widgets.Select(name='Decomposition', options=['PCA', 'NMF', 'ICA'], value='PCA', width=100)
 clahe_toggle = pn.widgets.Checkbox(name='Apply CLAHE (global, before tiling)', value=False)
 
 # Labels are 1-based (PC1..PC10, matching the PC spectra plot); values are
@@ -283,6 +330,10 @@ frame_input = pn.widgets.IntInput(name='Go to frame', value=0, start=0, end=0, w
 alpha_slider = pn.widgets.FloatSlider(name='Cluster overlay opacity', start=0.0, end=1.0,
                                      step=0.05, value=state['alpha'])
 legend_md = pn.pane.Markdown("", width=520)
+color_scheme_select = pn.widgets.Select(name='Color scheme', options=list(COLOR_SCHEMES),
+                                        value=DEFAULT_COLOR_SCHEME, width=240)
+cluster_toggle = pn.widgets.CheckBoxGroup(name='Show clusters', options={}, value=[], inline=True,
+                                          disabled=True)
 
 
 def _legend_markdown():
@@ -290,13 +341,19 @@ def _legend_markdown():
     the cluster's dominant correlogram component and that component's
     dominant angular periodicity, e.g. "0 (PC3, 60.0°)" -- see
     dynamic_pipeline.compute_cluster_dominant_components. Component names
-    are 1-based to match the "PCs used for clustering" checkboxes."""
+    are 1-based to match the "PCs used for clustering" checkboxes. Clusters
+    switched off in the "Show clusters" checkboxes are left out."""
     if centroids is None or pca_components is None:
         return ""
-    label = 'PC' if current_method == 'pca' else 'NMF'
+    label = COMPONENT_PREFIX.get(current_method, 'PC')
     dominant = compute_cluster_dominant_components(centroids, selected_pcs, pca_components, n_bins)
+    visible = set(state['visible'])
+    if not visible:
+        return "**Clusters:** none shown -- tick clusters above to show them."
     items = []
     for i, ((r, g, b), d) in enumerate(zip(CLUSTER_COLORS, dominant)):
+        if i not in visible:
+            continue
         items.append(
             f'<span style="white-space:nowrap;">'
             f'<span style="color:rgb({r},{g},{b});font-size:16px;">&#9632;</span> '
@@ -336,9 +393,38 @@ def on_alpha_change(event):
     refresh()
 
 
+def _reset_cluster_toggle():
+    """After every (re)clustering: one checkbox per cluster, all on.
+    Cluster numbers are reassigned by each K-means fit, so earlier on/off
+    choices don't carry over."""
+    state['visible'] = list(range(N_CLUSTERS_ACTUAL))
+    cluster_toggle.options = {f'Cluster {i}': i for i in range(N_CLUSTERS_ACTUAL)}
+    cluster_toggle.value = list(state['visible'])
+    cluster_toggle.disabled = N_CLUSTERS_ACTUAL == 0
+
+
+def on_color_scheme_change(event):
+    """Recolors the current clusters; no re-clustering."""
+    global CLUSTER_COLORS
+    state['color_scheme'] = event.new
+    if N_CLUSTERS_ACTUAL == 0:
+        return
+    CLUSTER_COLORS = _cluster_colors(N_CLUSTERS_ACTUAL)
+    legend_md.object = _legend_markdown()
+    refresh()
+
+
+def on_cluster_toggle_change(event):
+    state['visible'] = sorted(event.new)
+    legend_md.object = _legend_markdown()
+    refresh()
+
+
 frame_slider.param.watch(on_frame_change, 'value')
 frame_input.param.watch(on_frame_input_change, 'value')
 alpha_slider.param.watch(on_alpha_change, 'value')
+cluster_toggle.param.watch(on_cluster_toggle_change, 'value')
+color_scheme_select.param.watch(on_color_scheme_change, 'value')
 
 
 def _selected_pc_indices():
@@ -376,6 +462,7 @@ def _refit_clustering():
     N_CLUSTERS_ACTUAL = centroids.shape[0]
 
     CLUSTER_COLORS = _cluster_colors(N_CLUSTERS_ACTUAL)
+    _reset_cluster_toggle()
     legend_md.object = _legend_markdown()
     pc_selection_status.object = (f"Clustered into {N_CLUSTERS_ACTUAL} clusters on "
                                   f"{len(idx)}/{X_pca_grid.shape[-1]} PCs: {_pc_names(idx)}")
@@ -513,6 +600,7 @@ def load_source(path):
     centroids = torch.as_tensor(result.centroids, device=device, dtype=torch.float32)
     N_CLUSTERS_ACTUAL = centroids.shape[0]
     CLUSTER_COLORS = _cluster_colors(N_CLUSTERS_ACTUAL)
+    state['visible'] = list(range(N_CLUSTERS_ACTUAL))
 
     state['frame'] = N_FRAMES // 2
     frame_fig, img_source = build_frame_figure()
@@ -567,7 +655,7 @@ record_button = pn.widgets.Button(name='● Record video', button_type='danger',
 record_status = pn.pane.Markdown('', width=520)
 
 
-def _record_worker(save_path, fps, start_f, end_f, alpha, doc):
+def _record_worker(save_path, fps, start_f, end_f, alpha, visible, colors, doc):
     def set_status(text):
         if doc is not None:
             doc.add_next_tick_callback(lambda: setattr(record_status, 'object', text))
@@ -587,7 +675,7 @@ def _record_worker(save_path, fps, start_f, end_f, alpha, doc):
             set_status(f"**Failed to open** `{save_path}` for writing.")
             return
         for i, f in enumerate(range(start_f, end_f + 1)):
-            rgb = compute_overlay_rgb(f, alpha)
+            rgb = compute_overlay_rgb(f, alpha, visible, colors)
             bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
             writer.write(bgr)
             if i % 20 == 0 or i == n - 1:
@@ -610,6 +698,9 @@ def on_record_click(event):
     end_f = max(record_start_input.value, record_end_input.value)
     fps = record_fps_input.value
     alpha = state['alpha']
+    # snapshots: later checkbox / color-scheme changes don't affect this recording
+    visible = list(state['visible'])
+    colors = CLUSTER_COLORS.copy()
 
     try:
         os.makedirs(save_dir, exist_ok=True)
@@ -622,7 +713,7 @@ def on_record_click(event):
     record_status.object = f"Recording frames {start_f}-{end_f} to `{save_path}`..."
 
     doc = pn.state.curdoc
-    threading.Thread(target=_record_worker, args=(save_path, fps, start_f, end_f, alpha, doc),
+    threading.Thread(target=_record_worker, args=(save_path, fps, start_f, end_f, alpha, visible, colors, doc),
                      daemon=True).start()
 
 
@@ -634,7 +725,7 @@ record_button.on_click(on_record_click)
 
 record_controls = pn.Column(
     "### Record video",
-    "Records the cluster-overlay video (at the current opacity setting) to an mp4 file.",
+    "Records the cluster-overlay video (at the current opacity and with the clusters currently shown) to an mp4 file.",
     record_dir_input,
     record_filename_input,
     pn.Row(record_start_input, record_end_input, record_fps_input),
@@ -672,7 +763,8 @@ app = pn.Column(
     pn.layout.Divider(),
     bokeh_pane,
     pn.Row(frame_slider, frame_input),
-    alpha_slider,
+    pn.Row(alpha_slider, color_scheme_select),
+    pn.Row(pn.pane.Markdown("**Show clusters:**", margin=(5, 5)), cluster_toggle),
     legend_md,
     pn.layout.Divider(),
     record_controls,

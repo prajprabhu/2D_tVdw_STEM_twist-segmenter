@@ -9,14 +9,14 @@ Each frame is cut into overlapping tiles, and each tile is analysed as follows:
 3. Sample the angular intensity around that ring.
 4. Take its circular autocorrelation, the "correlogram".
 
-The correlogram gives that tile's twist angle. Across all tiles, the correlograms are the feature vectors for PCA/NMF and K-means, which segment the image into structural phases at pixel resolution.
+The correlogram gives that tile's twist angle. Across all tiles, the correlograms are the feature vectors for PCA/NMF/ICA and K-means, which segment the image into structural phases at pixel resolution.
 
 There are two browser apps and three example notebooks:
 
 | | What it does |
 |---|---|
 | **Tile Inspector** (`tile_inspector_app.py`) | Drag a box onto any tile of a frame and see each stage for that tile live: raw tile, Hann-windowed FFT, radial profile and detected Bragg ring, angular profile, and correlogram. Tile size, stride, material/d-spacing, pixel size, mean subtraction and CLAHE are all adjustable. |
-| **Cluster Map Inspector** (`cluster_map_inspector_app.py`) | Runs the full pipeline on a whole image or video: tiling → batched correlograms → PCA or NMF → K-means. It then overlays a pixel-resolution cluster map on the frame. You can choose which PCs feed the clustering, change the number of clusters live, view the PC spectra, scrub or play through frames, and record the overlay to `.mp4`. |
+| **Cluster Map Inspector** (`cluster_map_inspector_app.py`) | Runs the full pipeline on a whole image or video: tiling → batched correlograms → PCA, NMF or ICA → K-means. It then overlays a pixel-resolution cluster map on the frame. You can choose which PCs feed the clustering, change the number of clusters live, view the PC spectra, scrub or play through frames, and record the overlay to `.mp4`. |
 | `examples/twist_mapper_GPU_demo.ipynb` | Step-by-step, single-tile walk-through of the pipeline. |
 | `examples/correlogram_pca_demo.ipynb` | Correlograms for every tile, followed by PCA and loading plots. |
 | `examples/pixel_phase_map.ipynb` | Pixel-resolution K-means phase maps, PC score maps, and area fraction vs. frame. |
@@ -82,7 +82,9 @@ Neither app loads anything at startup:
 2. Choose the **Material**; the default is MoS₂. This sets the expected Bragg d-spacing, which you can override in the **d-spacing** box. Check the **Pixel size**: it is read from `.npz` metadata when present, and otherwise you enter it.
 3. Set the **Tile size** and **Stride** for your magnification (defaults: 128 and 20). The expected first-order ring radius in FFT pixels is `tile_size × pixel_size / d_spacing`. It should sit well away from the FFT center, ideally at least 10–15 px, so increase the tile size for high-magnification images.
 
-In the Cluster Map Inspector, clustering is a separate step from tiling and PCA/NMF. Under **PCs used for clustering**, choose the components (default PC1–PC4 and PC6) and the **Number of clusters** (default 5), then click **Compute clustering**. This re-runs only K-means, without recomputing the correlograms. The legend shows each cluster's dominant component and that component's dominant angle.
+In the Cluster Map Inspector, clustering is a separate step from tiling and the decomposition (PCA, NMF or ICA). Under **PCs used for clustering**, choose the components (default PC1–PC4 and PC6) and the **Number of clusters** (default 5), then click **Compute clustering**. This re-runs only K-means, without recomputing the correlograms. The legend shows each cluster's dominant component and that component's dominant angle.
+
+Under the map, tick or untick clusters in **Show clusters** to hide them from the map and legend, and pick the overlay colours from **Color scheme**. Okabe-Ito, the default, is colour-blind safe and reads well over grayscale images and in slides.
 
 Both apps have a **Go to frame** box next to the frame slider for jumping to a frame of a video.
 

@@ -19,12 +19,14 @@ generation is the only stage that needed to change shape to make a full
 recompute fast enough to trigger interactively.
 
 The decomposition stage between correlograms and K-means is pluggable
-(run_dynamic_pipeline's `method` parameter): 'pca' (default) or 'nmf' --
-see compute_nmf's docstring for why NMF needs a different (non-negative,
-not z-scored) preprocessing and what that changes about the resulting
-components. NMF runs on scikit-learn/CPU (cuML has no NMF as of this
-writing), so it's the slowest stage in that mode, but still on the order
-of a few seconds for the reference video, not minutes.
+(run_dynamic_pipeline's `method` parameter): 'pca' (default), 'nmf' or
+'ica'. See compute_nmf's docstring for why NMF needs a different
+(non-negative, not z-scored) preprocessing and what that changes about the
+resulting components, and compute_ica's for how ICA relates to PCA (same
+subspace, rotated towards statistically independent components). NMF and
+ICA run on scikit-learn/CPU (cuML has neither as of this writing), so the
+decomposition is the slowest stage in those modes: seconds for the
+reference video (ICA ~16 s on 545k tiles), not minutes.
 
 BatchedCorrelogramPipeline computes the same math as
 CorrelogramDataset + TileFFTAnalysis (verified stage-by-stage against
@@ -53,6 +55,7 @@ Windows.
 
 from dataclasses import dataclass, field
 import time
+import warnings
 
 import numpy as np
 import matplotlib.pyplot as plt
@@ -509,6 +512,95 @@ def compute_nmf(X_nonneg, n_components: int, random_state: int = 0, max_iter: in
     return W.astype(np.float32), nmf.components_.astype(np.float32)
 
 
+def compute_ica(X_standardized, n_components: int, random_state: int = 0,
+                max_iter: int = 500) -> tuple:
+    """Fits FastICA on the z-scored correlogram matrix -- the third option
+    for run_dynamic_pipeline's decomposition stage (method='ica'), next to
+    PCA and NMF. scikit-learn, CPU-only: cuML has no ICA.
+
+    Same input as PCA (z-scored correlograms), and FastICA starts from the
+    same place: it whitens the data onto its top `n_components` principal
+    directions. PCA stops there. ICA then rotates within that subspace to
+    make the per-tile scores as statistically *independent* (maximally
+    non-Gaussian) as possible, not just uncorrelated. So ICA spans the same
+    subspace as the top-n PCs but splits it differently: PCA's components
+    are ordered variance directions that often mix several angular
+    signatures, whereas an IC tends to isolate one signature that is
+    strongly present in some tiles and absent in others (e.g. one twist
+    angle's satellite peaks), which can make clusters easier to read.
+
+    ICA itself has no component order or sign. To make results
+    reproducible and comparable with PCA, this function:
+      * orders components by the variance each one reconstructs
+        (descending), and returns that as `explained_variance_ratio`. The
+        sources are uncorrelated with unit variance, so component k
+        reconstructs ||mixing[:, k]||^2 of the total variance, and the
+        ratios sum to the same total as PCA's top `n_components`;
+      * flips each component's sign so its largest-magnitude basis entry
+        is positive. K-means doesn't care about sign; this only keeps the
+        spectra plots consistent between runs.
+
+    The returned `components` are the columns of the *mixing* matrix
+    (n_components, n_bins), i.e. each IC's angular pattern in the
+    correlogram, since X ~= S @ components + mean. They are not the
+    unmixing filters (`FastICA.components_`), which are much less
+    interpretable as angular patterns. That keeps find_dominant_frequencies
+    / plot_pc_spectra / compute_cluster_dominant_components meaningful,
+    as for PCA loadings and NMF basis vectors.
+
+    Parameters
+    ----------
+    X_standardized : torch.Tensor, cupy.ndarray or np.ndarray, shape (N, n_bins)
+        z-scored correlograms (same input as PCA).
+    n_components : int
+    random_state : int
+    max_iter : int
+        Raise it if a ConvergenceWarning shows up.
+
+    Returns
+    -------
+    S : np.ndarray (N, n_components)
+        Per-tile independent-component scores (unit variance), analogous
+        to PCA's X_pca.
+    explained_variance_ratio : np.ndarray (n_components,)
+        Fraction of the total variance each IC reconstructs (see above).
+    components : np.ndarray (n_components, n_bins)
+        IC angular patterns (mixing-matrix columns), analogous to PCA's
+        components_.
+    """
+    from sklearn.decomposition import FastICA
+
+    if torch.is_tensor(X_standardized):
+        X_np = X_standardized.detach().cpu().numpy()
+    elif cp is not None and isinstance(X_standardized, cp.ndarray):
+        X_np = cp.asnumpy(X_standardized)
+    else:
+        X_np = np.asarray(X_standardized)
+    # whiten_solver='eigh' is much faster than 'svd' when n_samples >> n_features
+    # (hundreds of thousands of tiles vs n_bins=360).
+    ica = FastICA(n_components=n_components, whiten='unit-variance', whiten_solver='eigh',
+                  max_iter=max_iter, random_state=random_state)
+    with warnings.catch_warnings():
+        # Correlograms are symmetric in lag, so the covariance is rank-deficient
+        # (about n_bins/2) and 'eigh' warns about small singular values. Only the
+        # top n_components eigenvectors are kept, and those are well conditioned.
+        warnings.filterwarnings('ignore', message='There are some small singular values')
+        S = ica.fit_transform(X_np)
+    mixing = ica.mixing_.T                       # (n_components, n_bins)
+
+    var = (mixing ** 2).sum(axis=1) * S.var(axis=0)
+    total_var = X_np.var(axis=0).sum()
+    order = np.argsort(var)[::-1]
+    S, mixing, var = S[:, order], mixing[order], var[order]
+
+    signs = np.sign(mixing[np.arange(mixing.shape[0]), np.abs(mixing).argmax(axis=1)])
+    signs[signs == 0] = 1
+    S, mixing = S * signs, mixing * signs[:, None]
+
+    return (S.astype(np.float32), (var / total_var).astype(np.float32),
+            mixing.astype(np.float32))
+
+
 def refit_kmeans(X_pca_z, n_clusters: int, random_state: int = 0) -> tuple:
     """Re-fits K-means on an already PCA-transformed + standardized feature
     matrix, without redoing CLAHE/tiling/correlograms/PCA/standardization --
@@ -569,14 +661,16 @@ class DynamicPipelineResult:
     spatial_coords: torch.Tensor            # (N, 3), dtype long, [frame, row, col]
     X_standardized: torch.Tensor            # (N, n_bins) -- z-scored correlograms fed to PCA;
                                             # meaningless (not built) when method='nmf', see below
-    X_pca: torch.Tensor                     # (N, n_components) -- PCA scores or NMF's W, per `method`
-    explained_variance_ratio: np.ndarray    # (n_components,) -- PCA only; None when method='nmf'
+    X_pca: torch.Tensor                     # (N, n_components) -- PCA scores, NMF's W or ICA
+                                            # sources, per `method`
+    explained_variance_ratio: np.ndarray    # (n_components,) -- PCA, or variance each IC
+                                            # reconstructs for 'ica'; None when method='nmf'
                                             # (not a defined concept for NMF)
     pca_components: np.ndarray              # (n_components, n_bins) -- PCA loadings or NMF basis
                                             # vectors, per `method`
     cluster_labels: np.ndarray              # (N,)
     centroids: np.ndarray                   # (n_clusters, n_components)
-    method: str                             # 'pca' or 'nmf' -- which decomposition produced
+    method: str                             # 'pca', 'nmf' or 'ica' -- which decomposition produced
                                             # X_pca/pca_components/explained_variance_ratio above
     Frames: int
     Rows: int
@@ -590,9 +684,10 @@ def run_dynamic_pipeline(video_tensor: torch.Tensor, tile_size: int, stride: int
                          tolerance: float = 0.15, n_bins: int = 360, apply_hann: bool = True,
                          subtract_mean: bool = False, frame_chunk_size: int = 32,
                          random_state: int = 0, verbose: bool = True,
-                         method: str = 'pca', nmf_max_iter: int = 200) -> DynamicPipelineResult:
+                         method: str = 'pca', nmf_max_iter: int = 200,
+                         ica_max_iter: int = 500) -> DynamicPipelineResult:
     """End-to-end dynamic run: (optional) global per-frame CLAHE -> tile
-    -> batched correlogram generation -> standardize -> GPU PCA (or NMF)
+    -> batched correlogram generation -> standardize -> GPU PCA (or NMF/ICA)
     -> GPU K-means. Meant to be fast enough to call again whenever the
     source video or CLAHE setting changes, unlike the notebook pipeline
     this mirrors (correlogram_pca_full.ipynb + tile_phase_map.ipynb /
@@ -612,21 +707,25 @@ def run_dynamic_pipeline(video_tensor: torch.Tensor, tile_size: int, stride: int
     expected_radius, tolerance, n_bins, apply_hann, subtract_mean, dr
         Passed to BatchedCorrelogramPipeline.
     n_components, n_clusters, random_state
-        Passed to the decomposition stage (PCA or NMF, see `method`) / K-means.
+        Passed to the decomposition stage (PCA, NMF or ICA, see `method`) / K-means.
     frame_chunk_size
         Passed to BatchedCorrelogramPipeline (bounds VRAM use).
-    method : 'pca' or 'nmf'
+    method : 'pca', 'nmf' or 'ica'
         Which decomposition to run on the correlogram matrix before
         K-means. 'pca' (default): cuML PCA on z-scored correlograms, same
         as before this parameter existed. 'nmf': scikit-learn NMF
         (compute_nmf) on the correlograms shifted to be non-negative
         (z-scoring would violate NMF's X >= 0 requirement, so this branch
         does NOT z-score first -- see compute_nmf's docstring for what
-        that changes about the resulting components). Everything after
+        that changes about the resulting components). 'ica': scikit-learn
+        FastICA (compute_ica) on the same z-scored correlograms as PCA.
+        Everything after
         this stage (z-scoring the scores, K-means, pixel-blend
         classification, PC-spectra plotting) is identical either way.
     nmf_max_iter
         Passed to compute_nmf when method='nmf'; ignored otherwise.
+    ica_max_iter
+        Passed to compute_ica when method='ica'; ignored otherwise.
 
     Returns
     -------
@@ -634,8 +733,8 @@ def run_dynamic_pipeline(video_tensor: torch.Tensor, tile_size: int, stride: int
     """
     timings = {}
     method = method.lower()
-    if method not in ('pca', 'nmf'):
-        raise ValueError(f"method must be 'pca' or 'nmf', got {method!r}")
+    if method not in ('pca', 'nmf', 'ica'):
+        raise ValueError(f"method must be 'pca', 'nmf' or 'ica', got {method!r}")
 
     t0 = time.time()
     if apply_clahe:
@@ -673,6 +772,9 @@ def run_dynamic_pipeline(video_tensor: torch.Tensor, tile_size: int, stride: int
         X_pca_np, pca_components = compute_nmf(X_standardized, n_components,
                                                random_state=random_state, max_iter=nmf_max_iter)
         explained_variance_ratio = None  # not a defined concept for NMF
+    elif method == 'ica':
+        X_pca_np, explained_variance_ratio, pca_components = compute_ica(
+            X_standardized, n_components, random_state=random_state, max_iter=ica_max_iter)
     else:
         X_pca_np, explained_variance_ratio, pca_components = _fit_pca(X_standardized, n_components)
     timings['decompose'] = time.time() - t0
